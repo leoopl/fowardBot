@@ -1,324 +1,557 @@
 # fowardBot
 
-A Telegram MTProto **userbot** that watches a set of chats/channels for keyword matches and forwards matching messages to a control chat you choose (your Saved Messages, or a private channel/group you own). Configured entirely via slash-commands — no web UI, no BotFather token required.
+A Telegram **userbot** that watches channels and groups for keywords and forwards every matching post to a chat you choose: your Saved Messages, or a private channel/group of your own. You control it entirely by typing slash-commands in that chat. It has no web UI and opens no ports.
+
+It logs in as **your own Telegram account** (through Telegram's MTProto API, using [Telethon](https://github.com/LonamiWebs/Telethon)), so it can read any channel your account has joined, including channels that would never add a bot. An optional BotFather bot can send you a push alert for each match.
 
 ---
 
-## Stack
+## Contents
 
-| Layer               | Technology                                                                                      |
-| ------------------- | ----------------------------------------------------------------------------------------------- |
-| Language            | Python 3.11                                                                                     |
-| Telegram client     | [Telethon](https://github.com/LonamiWebs/Telethon) 1.36 (MTProto userbot)                       |
-| Crypto acceleration | [cryptg](https://github.com/cher-nov/cryptg) 0.4 (optional C extension, much faster encryption) |
-| Containerisation    | Docker + Docker Compose                                                                         |
-| Base image          | `python:3.11-slim` (Debian Bookworm)                                                            |
-| Deployment target   | Oracle Cloud Always Free ARM64 (Ampere A1), but runs on any `linux/amd64` or `linux/arm64` host |
-
----
-
-## How it works
-
-1. The bot connects to Telegram as **your own account** (userbot, not a bot account).
-2. For every chat/channel on its watchlist, it **polls the recent history every `POLL_INTERVAL` seconds** (default 45s) and checks new messages.
-3. When a message text or caption contains a watched keyword (whole-word, case-insensitive), the original message is **natively forwarded** to your control chat — sender attribution and media are preserved.
-4. You control the keyword list and watched chats by typing slash-commands in the control chat.
-
-### Why it polls instead of relying on live updates
-
-A userbot session does **not** reliably receive real-time *push* updates for high-traffic broadcast channels — Telegram simply doesn't send `UpdateNewChannelMessage` for them to this kind of session (this was verified across two MTProto libraries: the update stream stays empty for these channels while the account is subscribed and the channels are actively posting). **Reading a chat's recent history on demand, however, works perfectly.** So the bot polls each watched chat's history on a short timer — this is the reliable delivery path. A live event handler also runs as a bonus; a shared dedup window means a message seen by both paths is forwarded only once.
-
-Trade-off: forwarding latency is up to `POLL_INTERVAL` seconds (default 45s) rather than instant. Lower it for faster forwarding at the cost of more API calls.
+1. [What it does](#what-it-does)
+2. [What's in this repository](#whats-in-this-repository)
+3. [Step-by-step guide: deploy on Oracle Cloud (Always Free)](#step-by-step-guide-deploy-on-oracle-cloud-always-free)
+4. [Running on any other Docker host](#running-on-any-other-docker-host)
+5. [Moving to another computer (without GitHub)](#moving-to-another-computer-without-github)
+6. [Using the bot](#using-the-bot)
+7. [Configuration reference](#configuration-reference)
+8. [Day-to-day operations](#day-to-day-operations)
+9. [How it works](#how-it-works)
+10. [Troubleshooting](#troubleshooting)
+11. [Security and privacy](#security-and-privacy)
+12. [Known limitations](#known-limitations)
 
 ---
 
-## Prerequisites
+## What it does
 
-- A Telegram account, **already subscribed to the channels you want to watch** (a userbot only sees chats your account is a member of).
-- A Telegram API application (free — see below).
-- Docker and Docker Compose installed on the host.
-
----
-
-## Getting your API credentials
-
-1. Open [https://my.telegram.org](https://my.telegram.org) and log in with your phone number.
-2. Go to **API development tools**.
-3. Create a new application (name and platform don't matter).
-4. Note the **App api_id** (integer) and **App api_hash** (32-character hex string).
-
-> These credentials identify your application to Telegram. Keep them secret — never commit them to version control.
-
----
-
-## Setup
-
-### 1. Get the code
-
-```bash
-git clone <repo-url> fowardBot   # or copy the folder to the host (see Oracle deploy below)
-cd fowardBot
+```mermaid
+flowchart LR
+    W["Watched channels / groups"] -->|"history poll every POLL_INTERVAL s"| P["Poller"]
+    W -->|"live updates (when Telegram sends them)"| L["Live listener"]
+    P --> M{"Keyword match?<br/>not seen before?"}
+    L --> M
+    M -->|yes| F["Native forward"]
+    F --> C["Control chat"]
+    F -.->|optional| N["Notifier bot posts a 🔔 alert"]
+    N -.-> C
+    U["You"] -->|"/add_keyword, /add_chat, …"| C
 ```
 
-### 2. Create your `.env` file
+- **Keyword watching:** whole-word, case-insensitive, and multi-word phrases are supported (`rio de janeiro`, `rtx 5090`, `C++`).
+- **Native forwards:** the original post (with media and source attribution) appears in your control chat.
+- **Reliable delivery:** each watched chat's history is polled every 45 s by default (see [why](#why-it-polls)). Bursts of posts are worked through batch by batch, never skipped.
+- **No backlog spam:** when the bot starts, or a chat is added, it records the latest post and only forwards posts made after that.
+- **Configured from Telegram:** keywords and chats are changed with slash-commands and saved immediately. No restart needed.
+- **Optional push notifications:** a userbot's own forwards don't notify you, so a small BotFather bot can post a `🔔 keyword — snippet` alert, which does.
+- **Runs in Docker:** a single container with health checks, built for a free Oracle Cloud ARM VM but works on any Linux host with Docker.
+
+---
+
+## What's in this repository
+
+| Path | What it is |
+| --- | --- |
+| `main.py` | Entry point. Reads settings from the environment, connects to Telegram (logging in interactively on the first run), runs the startup warmup, registers the listeners, and starts the poller and the heartbeat loop. |
+| `handlers.py` | The bot's logic: slash-commands, the live listener, the history poller, safe forwarding (flood-wait and "forwarding restricted" handling), the `/chatid` helper, optional notifications, and `DIAG` logging. |
+| `config_store.py` | Loads and saves the keyword list and watchlist (`config.json`). Saves are atomic (temp file → `fsync` → rename), so a crash never leaves a half-written file. A corrupt file stops startup rather than being overwritten. |
+| `matcher.py` | Builds one regular expression from all keywords and finds whole-word, case-insensitive matches. |
+| `requirements.txt` | Pinned dependencies: `telethon==1.36.0`, and `cryptg==0.4.0` (optional, faster encryption; prebuilt wheels exist for amd64 and arm64). |
+| `Dockerfile` | Two-stage build on `python:3.11-slim`: the first stage builds the dependency wheels, the second installs only those wheels, so the final image has no compilers. |
+| `docker-compose.yml` | The single `forwardbot` service: settings from `.env`, two named volumes, `restart: unless-stopped`, and a heartbeat-based health check. |
+| `.env.example` | Template for `.env`, listing every setting with comments. |
+| `.gitignore` | Keeps secrets and local files out of git: `.env`, `*.session`, `__pycache__/`, `ssh*` (VM SSH keys), and `config/config.json` (left over from an older layout; the config now lives in a Docker volume). |
+| `scripts/cloud-init.yml` | Oracle Cloud setup script that runs automatically on the VM's first boot: installs Docker, sets up a firewall allowing only SSH, adds 2 GB of swap, enables fail2ban and automatic security updates, and creates `~/fowardBot`. |
+| `scripts/cloud-init.sh` | The same setup written as a shell script, for when you'd rather paste a script than cloud-config. Logs to `/var/log/cloud-init-fowardbot.log`. |
+| `scripts/first-login.sh` | Run once after your first SSH login. Checks setup finished, asks for `API_ID`/`API_HASH`, builds the image, runs the Telegram login, checks the session was saved, then starts the bot in the background. |
+| `scripts/init.sh` | Alternative to cloud-init for an **already running** Ubuntu server: does the same setup when run with `sudo`, safe to run more than once, then prints next steps. |
+
+**Local-only files (never committed):**
+
+| Path | What it is |
+| --- | --- |
+| `.env` | Your real settings and secrets. Created from `.env.example`. |
+| `ssh-key-*.key` | The VM's SSH private key, if you saved it here (Oracle names downloaded keys this way). Ignored by the `ssh*` rule. |
+| `__pycache__/` | Python bytecode from running modules locally. Safe to delete. |
+
+**Docker volumes** (created by Compose; prefixed with the **lowercased folder name**, so `fowardbot_…` when the project lives in `~/fowardBot`):
+
+| Volume | Mounted at | Contents |
+| --- | --- | --- |
+| `fowardbot_session` | `/sessions` | `userbot_tl.session` (your Telegram login) and `heartbeat` (used by the health check) |
+| `fowardbot_config` | `/app/config` | `config.json` (your keywords and watched chats) |
+
+Both survive restarts, rebuilds and `docker compose down`. Only `docker compose down -v` or `docker volume rm` deletes them.
+
+---
+
+## Step-by-step guide: deploy on Oracle Cloud (Always Free)
+
+This takes you from nothing to a bot running 24/7 on a free Oracle Cloud ARM VM. Allow 20–30 minutes.
+
+### Step 0: What you need
+
+- A **Telegram account** that has **already joined** every channel or group you want to watch. The bot can only read chats your account is a member of.
+- An **Oracle Cloud** account (the Always Free tier is enough).
+- A computer with `ssh` (and `rsync` or `git` to copy the code). Linux, macOS, or Windows with WSL all work.
+
+### Step 1: Get your Telegram API credentials
+
+1. Open <https://my.telegram.org> and log in with your phone number.
+2. Click **API development tools**.
+3. Create an application. Name, platform and URL don't matter.
+4. Copy the **App api_id** (a number) and **App api_hash** (32 hex characters).
+
+> Treat these like a password: they identify your app to Telegram. Never commit them.
+
+### Step 2: Create the Oracle Cloud VM
+
+In the Oracle Cloud console: **Compute → Instances → Create instance**. Oracle renames these screens now and then, so look for the closest match.
+
+1. **Image:** *Canonical Ubuntu 24.04*.
+2. **Shape:** *Ampere → VM.Standard.A1.Flex*. 1 OCPU / 6 GB RAM is plenty (Always Free allows up to 4 OCPU / 24 GB in total).
+3. **Networking:** keep the default VCN with a **public IPv4 address**. No ports beyond SSH are needed, because the bot only makes outbound connections.
+4. **SSH keys:** choose *Generate a key pair for me* and **save the private key** (a file named like `ssh-key-2026-06-03.key`). Keep it somewhere safe, such as `~/.ssh/`. If you keep it in this project folder, `.gitignore` already keeps it out of git.
+5. **Show advanced options → Management → Initialization script → Paste cloud-init script:** paste the whole contents of [`scripts/cloud-init.yml`](scripts/cloud-init.yml).
+6. Click **Create** and note the instance's **public IP address**.
+
+> If you get *"Out of capacity"* for the A1 shape, try another availability domain or try again later. This is common on the free tier.
+
+### Step 3: Connect over SSH and wait for setup to finish
 
 ```bash
-cp .env.example .env
+chmod 400 ~/.ssh/ssh-key-<date>.key                 # ssh refuses keys others can read
+ssh -i ~/.ssh/ssh-key-<date>.key ubuntu@<public-ip>
 ```
 
-Open `.env` and fill it in:
-
-```env
-API_ID=12345678
-API_HASH=0123456789abcdef0123456789abcdef
-LOG_LEVEL=INFO
-CONTROL_CHAT=me
-```
-
-| Variable        | Description                                                                                                                                      |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `API_ID`        | Integer from my.telegram.org                                                                                                                     |
-| `API_HASH`      | 32-char hex string from my.telegram.org                                                                                                          |
-| `LOG_LEVEL`     | `DEBUG`, `INFO`, `WARNING`, or `ERROR` (default: `INFO`)                                                                                         |
-| `CONTROL_CHAT`  | Where commands are read and forwards are sent. Accepts `me`/`self` = Saved Messages (default), a numeric chat id (e.g. `-1001234567890`), or a bare `@username`. See below. |
-| `POLL_INTERVAL` | Seconds between history polls of each watched chat (default: `45`). Lower = faster forwarding, more API calls.                                   |
-| `DIAG`          | Set to `1` to enable per-message diagnostic logging (default: off). See [Diagnostics](#diagnostics).                                             |
-
-### Using a dedicated chat instead of Saved Messages
-
-By default the bot reads commands from and forwards matches to your **Saved Messages** (`CONTROL_CHAT=me`). To keep it out of your Saved Messages, point it at a private channel or group you own:
-
-1. Create a **private channel** (or group) in Telegram with your account.
-2. With the bot already running, send `/chatid` in that channel. The bot replies with the numeric id (e.g. `-1001234567890`).
-3. Set `CONTROL_CHAT=-1001234567890` in `.env` and restart: `docker compose up -d`.
-
-From then on, send all `/add_keyword`, `/add_chat`, etc. commands in that channel, and matches are forwarded there too. The `/chatid` command works in any chat at any time.
-
-> The bot must be able to post in the target chat — automatic if you created it (you're the owner/admin).
-
-### 3. Build the Docker image
+On the VM, wait for the first-boot setup to finish (Docker install, firewall, swap, …):
 
 ```bash
+cloud-init status --wait      # prints "status: done" when finished
+cat ~/.cloud-init-done        # timestamp written by the setup script
+```
+
+> If you connected **before** setup finished, log out and back in once. That gives your session the `docker` group permission it needs to run `docker` without `sudo`.
+
+### Step 4: Copy the project to the VM
+
+Use **one** of the options below. The project **must** end up in `~/fowardBot` (spelled exactly like that), because `first-login.sh` looks there.
+
+**Option A: from your computer with rsync** (run inside your local project folder):
+
+```bash
+rsync -av \
+  --exclude '.git' --exclude '__pycache__' --exclude 'ssh*' --exclude '.env' \
+  -e "ssh -i ~/.ssh/ssh-key-<date>.key" \
+  ./ ubuntu@<public-ip>:~/fowardBot/
+```
+
+The excludes keep your SSH key and local `.env` off the server. `first-login.sh` will create a fresh `.env` there.
+
+**Option B: clone from GitHub** (on the VM). Note the explicit target folder name:
+
+```bash
+git clone https://github.com/leoopl/forwardBot.git ~/fowardBot
+```
+
+If the repository is private, either set up git credentials on the VM or use Option A.
+
+### Step 5: Run the first-login script
+
+On the VM:
+
+```bash
+bash ~/fowardBot/scripts/first-login.sh
+```
+
+What happens, in order:
+
+1. **Checks:** setup finished, Docker works, and all project files are present.
+2. **`.env`:** created from `.env.example`. The script asks for your `API_ID` and `API_HASH` from Step 1.
+3. **Build:** `docker compose build`. The first build takes a few minutes.
+4. **Telegram login:** press Enter when asked, then answer Telethon's prompts:
+
+   ```
+   Please enter your phone (or bot token): +5511999999999
+   Please enter the code you received: 12345
+   Please enter your password:            ← only if you use two-step verification
+   Signed in successfully as <your name>; remember to not break the ToS ...
+   ```
+
+   The code arrives **inside the Telegram app** (from the "Telegram" service chat), not by SMS.
+
+5. Wait for the log line **`up — forwarding watched keywords to control chat`**, then press **Ctrl-C**. That stops only the temporary login container. Your session is already saved in the `fowardbot_session` volume.
+6. The script **checks the session file exists**, starts the bot in the background (`docker compose up -d`), and shows the last 20 log lines.
+
+### Step 6: Check it's running
+
+```bash
+cd ~/fowardBot
+docker compose ps                    # STATUS turns "(healthy)" within ~2 minutes
+docker compose logs -f forwardbot    # Ctrl-C stops following; the bot keeps running
+```
+
+A healthy startup log looks like this:
+
+```
+control chat: me
+warmup: primed entity cache from 143 dialogs
+warmup: control chat resolved id=123456789
+watchlist: monitoring 0 chat(s)
+up — forwarding watched keywords to control chat (poll every 45s)
+poller: started (every 45s)
+```
+
+### Step 7: Configure it from Telegram
+
+Open **Saved Messages** in any Telegram app (the default control chat) and send:
+
+```
+/help
+```
+
+The bot answers with the command list. Then add what you want to watch. Send each command as a **separate message**:
+
+```
+/add_chat @somedealschannel -1001234567890
+```
+
+```
+/add_keyword RTX 5090
+Rio de Janeiro
+cupom
+```
+
+The second message adds three keywords at once: one per line, using Shift+Enter for the new lines. Check the result with `/list_chats` and `/list_keywords`. See [Using the bot](#using-the-bot) for every command.
+
+### Step 8: Test it end to end
+
+1. In Telegram, create a throwaway **channel** (any name), separate from your control chat.
+2. Post `/chatid` in the test channel. The bot replies `chat id: -100XXXXXXXXXX`.
+3. In Saved Messages, send these as two separate messages: `/add_chat -100XXXXXXXXXX`, then `/add_keyword zebra42`.
+4. **Wait about a minute.** On its next cycle the poller records the channel's current latest post as its starting point, so anything posted before then counts as "old".
+5. Post `hello zebra42` in the test channel.
+6. Within `POLL_INTERVAL` seconds (45 s by default), the post appears in Saved Messages, and the logs show:
+
+   ```
+   forwarded (poll) chat=-100XXXXXXXXXX msg=3 via keyword='zebra42'
+   ```
+
+7. Clean up with `/remove_chat -100XXXXXXXXXX` and `/remove_keyword zebra42`.
+
+### Step 9 (optional): Use a dedicated control channel and get push notifications
+
+By default everything goes to Saved Messages, and **you get no notification** for forwards: Telegram never notifies an account about messages it sent itself. To get alerts:
+
+**9a. Move the bot to a private channel**
+
+1. Create a **private channel** (e.g. "fowardBot alerts").
+2. Post `/chatid` in it. The bot replies `chat id: -100…`.
+3. On the VM, set it in `.env` and apply it (`up -d` picks up `.env` changes; `restart` does **not**):
+
+   ```bash
+   cd ~/fowardBot
+   nano .env                 # CONTROL_CHAT=-100…
+   docker compose up -d
+   ```
+
+From now on, send commands **in that channel**. Saved Messages no longer responds.
+
+**9b. Add a notifier bot**
+
+1. In Telegram, talk to [@BotFather](https://t.me/BotFather), send `/newbot`, follow the prompts, and copy the **token**.
+2. Add that bot to your control channel as an **administrator** with permission to **post messages**.
+3. Set `NOTIFY_BOT_TOKEN=<token>` in `.env`, then run `docker compose up -d`.
+4. The logs should now show `bot-ping notifications: enabled`. Each forward is followed by a `🔔 <keyword> — <snippet>` message from the bot, which **does** notify you (as long as the channel isn't muted).
+
+You're done. The bot restarts automatically after crashes and VM reboots (`restart: unless-stopped`).
+
+---
+
+## Running on any other Docker host
+
+Any Linux machine (amd64 or arm64) with Docker Engine and the Compose plugin works. On a fresh Ubuntu server you can run `sudo bash scripts/init.sh` to install and set up everything the cloud-init script would.
+
+```bash
+git clone https://github.com/leoopl/forwardBot.git fowardBot && cd fowardBot   # no GitHub? see the next section
+cp .env.example .env && nano .env      # set API_ID and API_HASH (plus any options)
 docker compose build
-```
-
-The build uses a multi-stage Dockerfile: the builder stage produces wheels (compiling `cryptg`'s C extension if no prebuilt wheel is available for the platform); the runtime stage installs only those wheels, so no compiler toolchain ends up in the final image.
-
-> **Note:** `cryptg` is optional acceleration. If it ever fails to build, remove the `cryptg==0.4.0` line from `requirements.txt` and rebuild — Telethon falls back to pure-Python crypto automatically (works identically, just slightly slower).
-
-### 4. First-run interactive authentication
-
-Required once. Telethon verifies your phone number and stores a session file.
-
-```bash
-docker compose run --rm forwardbot
-```
-
-Telethon will prompt you interactively:
-
-```
-Please enter your phone (or bot token): +<countrycode><number>
-Please enter the code you received: <code from the Telegram app>
-Please enter your password: <your 2FA password, if enabled>
-```
-
-When you see `up — forwarding watched keywords to control chat`, authentication succeeded and the session is written to the `fowardBot_session` Docker volume (`userbot_tl.session`). Press **Ctrl-C** to stop — the `--rm` flag removes the temporary container but the volume (and your session) is preserved.
-
-> **Important:** Complete this step **before** `docker compose up -d`. If you skip it, the container exits immediately with an error asking you to run this command first.
-
-### 5. Start the bot
-
-```bash
+docker compose run --rm forwardbot     # log in to Telegram; Ctrl-C after "up — forwarding …"
 docker compose up -d
 docker compose logs -f forwardbot
 ```
 
-You should see `watchlist: monitoring N chat(s)`, `up — forwarding …`, and `poller: started`. Within ~2 minutes `docker compose ps` reports the container as `healthy`.
+Then continue from [Step 7](#step-7-configure-it-from-telegram).
+
+> The code uses fixed in-container paths (`/sessions`, `/app/config`), so it is meant to run **in Docker**. Running `python main.py` directly on a host needs those directories to exist and be writable.
 
 ---
 
-## Re-authentication
+## Moving to another computer (without GitHub)
 
-If you ever need to log in again (session expired, volume deleted, account re-login):
+The git repository holds all the code: nothing else is needed to build the image. But four things live **outside git** and don't travel with a code-only copy:
+
+| What | Where it lives | Needed on the new computer? | How to bring it |
+| --- | --- | --- | --- |
+| `.env` | Project folder (gitignored) | **Yes** | Copy it privately, or rebuild it from `.env.example`. `API_ID`/`API_HASH` work on any machine; get the bot token again from @BotFather → `/mybots` → *API Token*; get `CONTROL_CHAT` with `/chatid`. |
+| Telegram login (`userbot_tl.session`) | `fowardbot_session` volume, on the machine that **runs** the bot | **Yes** | Log in again on the new machine (simplest), or copy the volume. |
+| Keywords and chats (`config.json`) | `fowardbot_config` volume, on the machine that **runs** the bot | Optional | Export/import it (see [Backups](#backups-and-moving-to-another-machine)), or add them again with commands. |
+| SSH key (`ssh-key-*.key`) | Project folder (gitignored) | Only to manage the Oracle VM from there | Copy it privately to a **Linux** filesystem (e.g. `~/.ssh/`) and `chmod 400` it. On WSL, `chmod` doesn't work on `/mnt/c/…`, and ssh rejects keys it considers too open. |
+
+The new computer also needs **Docker Engine with the Compose plugin**, and internet access to Docker Hub and PyPI for the build. GitHub access is not needed.
+
+**1. Package the code.** Commit first: these commands only include committed work.
 
 ```bash
-docker compose down
-docker volume rm fowardBot_session   # config (keywords/chats) is preserved
-docker compose run --rm forwardbot   # re-authenticate interactively
+git bundle create ../fowardBot.bundle --all                                  # full history, one file
+git archive --format=tar.gz --prefix=fowardBot/ -o ../fowardBot.tar.gz HEAD  # or: files only, no history
+```
+
+Neither includes `.env` or SSH keys. You can also copy the whole folder (zip, `tar`, USB stick), but that **does** include `.env` and the SSH key, so treat the copy as secret.
+
+**2. Unpack it on the new computer**, keeping the folder name `fowardBot` (the volume names come from it):
+
+```bash
+git clone fowardBot.bundle fowardBot        # from the bundle
+tar xzf fowardBot.tar.gz                    # or from the archive
+```
+
+Then copy `.env` into `fowardBot/` over a private channel (`scp`, USB), not chat or email.
+
+**3. Stop the bot on the old machine first:** `docker compose down`. Running both at once causes problems either way:
+
+- **Same session file in two places at once:** Telegram permanently invalidates it (`AuthKeyDuplicatedError`), and you must log in again everywhere.
+- **Two separate logins:** every match is forwarded twice.
+
+**4. Start it on the new machine.** If you want to keep your keywords and chats, export `config.json` on the old machine first (see [Backups](#backups-and-moving-to-another-machine)). Then:
+
+```bash
+cd fowardBot
+docker compose build
+docker compose run --rm forwardbot     # log in; Ctrl-C after "up — forwarding …" (this also creates the volumes)
+docker run --rm -v fowardbot_config:/c -v "$PWD":/in alpine cp /in/config.json /c/config.json   # optional: import ./config.json
 docker compose up -d
 ```
 
+**5. Clean up.** Once the new machine works, end the old machine's session in *Telegram → Settings → Devices*, and delete any `.env` or key copies you no longer need.
+
 ---
 
-## Commands
+## Using the bot
 
-All commands are sent as messages in your **control chat** (Saved Messages by default, or the channel set in `CONTROL_CHAT`).
+Send commands in your **control chat** (Saved Messages by default, or the chat set in `CONTROL_CHAT`).
+
+**Who can send commands:**
+
+- Saved Messages: only you.
+- A channel: you, or any admin who can post there.
+- A group: only your own messages; other members are ignored.
+- Anywhere: **forwarded messages are never treated as commands.** A watched post that happens to start with `/remove_keyword` is just content.
 
 ### Keywords
 
-| Command                    | Description                                                                                                                                      |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `/add_keyword <phrase>`    | Add a keyword or phrase to watch. Multi-word phrases are supported (e.g. `/add_keyword Rio de Janeiro`). Case-insensitive — stored in lowercase. **Add several at once:** put one keyword per line (see below). |
-| `/remove_keyword <phrase>` | Remove a keyword. Case-insensitive — `/remove_keyword RIO DE JANEIRO` removes `rio de janeiro`. Accepts one-per-line for bulk removal.            |
-| `/list_keywords`           | List all active keywords.                                                                                                                        |
+| Command | What it does |
+| --- | --- |
+| `/add_keyword <phrase>` | Watch a word or phrase. Put **one per line** to add several in one message. Stored in lowercase. |
+| `/remove_keyword <phrase>` | Stop watching it. Case-insensitive; also one per line. |
+| `/list_keywords` | Show all keywords. |
 
 ### Watched chats
 
-| Command                          | Description                                                                                                                       |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `/add_chat <id or @username>`    | Add a chat to the watchlist. Use the numeric ID (e.g. `-1001234567890`) or `@username`. It's resolved immediately and the poller picks it up on the next cycle — no restart needed. **Add several at once:** separate them with spaces, commas, or newlines. |
-| `/remove_chat <id or @username>` | Remove a chat from the watchlist. Accepts several (space/comma/newline separated).                                               |
-| `/list_chats`                    | List all watched chats. Entries with forwarding restrictions are marked with ⚠️.                                                  |
-
-> **Tip:** Supergroup and channel IDs are **negative**. If you pass a 13-digit ID starting with `100` and forget the leading `-`, the bot warns you and suggests the corrected value instead of silently watching the wrong chat.
+| Command | What it does |
+| --- | --- |
+| `/add_chat <id or @username>` | Watch a chat. Separate several with spaces, commas or newlines. Takes effect immediately; the poller records the chat's latest post on its next cycle, then forwards new matches. |
+| `/remove_chat <id or @username>` | Stop watching. Several at once supported. |
+| `/list_chats` | Show watched chats. `⚠️ forwards restricted` marks chats that block forwarding. |
 
 ### Utility
 
-| Command   | Description                                                                                                                                                          |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/help`   | Show the full command reference in the control chat (`/start` is an alias).                                                                                          |
-| `/chatid` | Reply with the current chat's numeric id — handy for discovering a private channel/group id to put in `CONTROL_CHAT`. Works in **any** chat, and only your own (outgoing) messages trigger it, so nobody else can. |
+| Command | What it does |
+| --- | --- |
+| `/help` (or `/start`) | Show the command reference. |
+| `/chatid` | Reply with the current chat's numeric id. Works in **any** chat, but only for messages you send yourself. Handy for finding channel ids. |
 
 ### Examples
-
-Single item per command:
-
-```
-/add_keyword RTX 5090
-/add_chat @somedealschannel
-/remove_chat @somedealschannel
-```
-
-Add **many keywords** in one message — one per line (Shift+Enter for a newline, Enter to send):
 
 ```
 /add_keyword Monitor BenQ Mobiuz EX3410R
 RTX 5090
 Rio de Janeiro
 ```
-
-Add **many chats** in one message — spaces, commas, or newlines all work:
+→ `✅ added 3: 'monitor benq mobiuz ex3410r', 'rtx 5090', 'rio de janeiro'`
 
 ```
-/add_chat @durov @telegram -1001234567890
+/add_chat @durov, @telegram -1001234567890
 ```
+→ `✅ watching 3: @durov (Pavel Durov), …` plus any entries that were duplicates or couldn't be found.
 
-The bot replies with a summary, e.g. `✅ added 3: …` plus any that were duplicates or couldn't be resolved.
+> **Channel and supergroup ids are negative** (`-100…`). If you type a 13-digit id starting with `100` without the `-`, the bot warns you and suggests the fix instead of watching the wrong chat.
+>
+> **"couldn't resolve … has this account joined?"** means your account isn't a member of that chat. Join it in Telegram, then `/add_chat` again.
 
-> **Membership prerequisite:** The bot only sees chats your Telegram account is a member of. If `/add_chat` replies that it couldn't resolve a chat, join/follow that channel in Telegram first, then re-add it.
+### Keyword matching rules
+
+- **Whole words only.** `car` matches "buy a car today", but not "cartoon" or "scarlet".
+- **Case-insensitive.** `RTX 5090` = `rtx 5090`.
+- **Phrases match exactly**, including single spaces: `rio de janeiro` doesn't match `rio  de janeiro` (two spaces).
+- **Keywords ending in punctuation work**, e.g. `C++` and `.NET`.
+- **Accents matter.** `cafe` does not match `café`. Add both forms if you need both.
+- Text **and media captions** are checked. Media without a caption is ignored.
+- Changes apply immediately. No restart needed.
 
 ---
 
-## Keyword matching rules
+## Configuration reference
 
-- **Whole-word only.** `/add_keyword car` matches `"buy a car today"` but not `"cartoon"` or `"scarlet"`.
-- **Case-insensitive.** Keywords are stored lowercase; matching uses `re.IGNORECASE`.
-- **Multi-word phrases.** `/add_keyword Rio de Janeiro` matches the exact phrase, including internal spaces.
-- **Punctuation-ending keywords** like `C++` or `.NET` are supported correctly (uses lookaround assertions instead of `\b`).
-- **Applied to text and captions.** Media messages without a caption are ignored.
-- Keyword changes take effect immediately — no restart needed.
+### Environment variables (`.env`)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `API_ID` | *(required)* | Number from my.telegram.org. |
+| `API_HASH` | *(required)* | 32-character hex string from my.telegram.org. |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. Below `DEBUG`, Telethon's own log is limited to warnings and errors, so the bot's lines stay readable. |
+| `CONTROL_CHAT` | `me` | Where commands are read and forwards are sent. `me`/`self` = Saved Messages; a numeric id such as `-1001234567890` = a channel/group (find it with `/chatid`); or a `@username`. |
+| `POLL_INTERVAL` | `45` | Seconds between history polls. Lower = faster forwards but more API calls (very low values risk Telegram flood limits). |
+| `NOTIFY_BOT_TOKEN` | *(empty = off)* | BotFather token for 🔔 alerts. The bot must be an **admin** of a channel/group control chat. With `CONTROL_CHAT=me`, a bot cannot post to your Saved Messages: it would try to message you directly instead, which only works if you've opened a chat with the bot and pressed *Start*. Otherwise each match logs `notify failed`. |
+| `DIAG` | *(empty = off)* | `1` logs every incoming message the live listener sees (chat id, match, first 100 characters). For debugging only: it logs message text from all your chats. |
+
+After editing `.env`, apply it with **`docker compose up -d`**. `docker compose restart` keeps the old settings.
+
+### `config.json` (keywords and watchlist)
+
+Stored in the `fowardbot_config` volume and rewritten after every change:
+
+```json
+{
+  "chats": [-1001234567890, "@somedealschannel"],
+  "keywords": ["rio de janeiro", "rtx 5090"]
+}
+```
+
+You can edit it by hand while the bot is **stopped** (see [Backups and moving to another machine](#backups-and-moving-to-another-machine)). If the file is not valid JSON, the bot refuses to start rather than overwrite it.
 
 ---
 
-## Project structure
+## Day-to-day operations
 
-```
-fowardBot/
-├── main.py            # Entry point: config, client, handlers, poller, heartbeat
-├── handlers.py        # Commands, forwarder, warmup, and the history poller
-├── config_store.py    # Config persistence (atomic JSON save, asyncio-safe)
-├── matcher.py         # Keyword regex builder and match evaluator
-├── Dockerfile         # Multi-stage build (builder + runtime)
-├── docker-compose.yml # Single-service stack with named volumes
-├── requirements.txt   # telethon==1.36.0, cryptg==0.4.0
-├── .env.example       # Environment variable template
-├── .gitignore         # Excludes .env, *.session, config/config.json
-└── scripts/           # Server provisioning helpers
-    ├── cloud-init.yml   # Oracle Cloud instance-creation script
-    ├── cloud-init.sh    # Shell form of the cloud-init provisioning
-    ├── first-login.sh   # Post-SSH setup (build, auth, start)
-    └── init.sh          # Single-script bootstrap alternative
-```
+Run these in the project folder (`~/fowardBot`):
 
-Two Docker named volumes are created automatically by Compose:
+| Task | Command |
+| --- | --- |
+| Follow logs | `docker compose logs -f forwardbot` |
+| Status and health | `docker compose ps` |
+| Apply `.env` changes | `docker compose up -d` |
+| Restart (same settings) | `docker compose restart forwardbot` |
+| Stop (keeps login and config) | `docker compose down` |
+| Start again | `docker compose up -d` |
+| ⚠️ Delete everything, including login and config | `docker compose down -v` |
 
-| Volume              | Contents                                       |
-| ------------------- | ---------------------------------------------- |
-| `fowardBot_session` | Telethon session file (`userbot_tl.session`)   |
-| `fowardBot_config`  | Bot configuration (`config.json`)              |
-
-Both volumes persist across container restarts and image rebuilds.
-
----
-
-## Deploying to a fresh Oracle Cloud VM
-
-Provisioning is scripted (Docker, firewall, swap, auto-updates, project dir).
-
-| Script                   | When                                                           | How                                 |
-| ------------------------ | -------------------------------------------------------------- | ----------------------------------- |
-| `scripts/cloud-init.yml` | **During instance creation** — before you have SSH access     | Paste/upload in the Oracle Cloud UI |
-| `scripts/first-login.sh` | **After your first SSH login**                                 | `bash ~/fowardBot/scripts/first-login.sh` |
-| `scripts/init.sh`        | Alternative: one-shot bootstrap of an already-running instance | `sudo bash scripts/init.sh`         |
-
-**Step 1 — instance creation:** when creating the Ampere A1 instance (Ubuntu 24.04), under **Advanced options → Initialization script** paste the contents of `scripts/cloud-init.yml`. It installs Docker, opens only SSH on the firewall, adds 2 GB swap (safety buffer for the `cryptg` wheel build), enables fail2ban + unattended-upgrades, and creates `~/fowardBot`.
-
-**Step 2 — copy the code and run setup:**
+### Updating the code
 
 ```bash
-# From your local machine — copy the project to the instance
-scp -r ./fowardBot ubuntu@<instance-ip>:~/
-
-# On the instance
-bash ~/fowardBot/scripts/first-login.sh
+cd ~/fowardBot
+git pull                      # or re-run the rsync command from Step 4 on your computer
+docker compose up -d --build  # rebuilds the image and recreates the container
 ```
 
-`first-login.sh` confirms Docker is up, creates `.env` (prompting for `API_ID`/`API_HASH`), builds the image, runs the interactive Telegram auth, then starts the bot detached.
+Your login and config live in volumes, so they survive updates.
 
-> **Note — keywords/chats don't transfer automatically.** The watchlist lives in the `fowardBot_config` volume on whatever machine created it. On a fresh VM you start empty: re-add via `/add_keyword` and `/add_chat`, or copy `config.json` into the new volume (see below).
+### Logging in again
 
----
-
-## Operational notes
-
-### Forwarding latency
-
-Forwarding happens within `POLL_INTERVAL` seconds (default 45s) of a post. Set `POLL_INTERVAL` lower in `.env` and restart for faster delivery, higher for fewer API calls.
-
-### No backlog spam
-
-On startup (and when you add a new chat) the poller **baselines** each chat — it records the latest message id and forwards nothing older. Only messages posted after that point are ever forwarded.
-
-### Forwarding restrictions
-
-Some channels enable "Restrict saving content". When the bot tries to forward such a message, Telegram rejects it (`ChatForwardsRestrictedError`). The bot logs one warning per channel, suppresses further warnings, and marks the channel with ⚠️ in `/list_chats`. Re-adding the chat lets it try once more.
-
-### Diagnostics
-
-Set `DIAG=1` in `.env` and restart to log every message the live event handler receives. Note: since the bot relies on **polling** (live push is unreliable for these channels), the most useful signal is the poller's own log line:
-
-```
-forwarded (poll) chat=-100… msg=12345 via keyword='cupom'
-```
-
-If forwards seem sparse, it's almost always because posts don't contain your exact (whole-word) keywords — check `/list_keywords`.
-
-### Migrating the watchlist between machines
-
-`config.json` lives in the `fowardBot_config` volume. To copy it to another host:
+Needed if the session was revoked (e.g. you ended it in *Telegram → Settings → Devices*) or the session volume was deleted:
 
 ```bash
-# On the source host
-docker run --rm -v fowardBot_config:/c -v "$PWD":/out alpine cp /c/config.json /out/config.json
-# scp config.json to the new host, then on the new host (before/after first start):
-docker run --rm -v fowardBot_config:/c -v "$PWD":/in alpine cp /in/config.json /c/config.json
+cd ~/fowardBot
+docker compose down
+docker volume rm fowardbot_session    # your keywords/chats are kept in fowardbot_config
+docker compose run --rm forwardbot    # log in; Ctrl-C after "up — forwarding …"
+docker compose up -d
+```
+
+Not sure of the volume names? `docker volume ls | grep -E 'session|config'`.
+
+### Backups and moving to another machine
+
+```bash
+# Export config.json from the volume into the current folder
+docker run --rm -v fowardbot_config:/c -v "$PWD":/out alpine cp /c/config.json /out/config.json
+
+# Import it on another host (after the first build there), then restart
+docker run --rm -v fowardbot_config:/c -v "$PWD":/in alpine cp /in/config.json /c/config.json
 docker compose restart forwardbot
 ```
 
-### Health check
+The Telegram login (`fowardbot_session`) can be copied the same way, but logging in again on the new host is simpler and safer.
 
-The container exposes a health check based on a heartbeat file at `/sessions/heartbeat`, touched at startup and refreshed every 60 seconds. If it's missing or older than 3 minutes, Docker marks the container unhealthy. Check with `docker compose ps`.
+---
 
-### Persistence across restarts
+## How it works
 
-Keywords and watched chats are saved to `config.json` after every mutating command and survive restarts and rebuilds. The in-memory dedup window (prevents double-forwarding) resets on restart — expected and harmless.
+### Startup
+
+1. `main.py` reads `.env` settings. If there is no session file and no interactive terminal, it exits with `no session file … run docker compose run --rm forwardbot first` (exit code 2), so a container that was never logged in fails loudly instead of hanging.
+2. Telethon connects (and asks for your phone number and code on the first run).
+3. **Warmup:** it goes through your dialogs to fill Telethon's cache of chats, finds the control chat's id, and looks up the id of every watched `@username`.
+4. It registers the listeners (commands, live forwarding, `/chatid`, optional `DIAG`), then starts the heartbeat and the poller.
+
+### Why it polls
+
+A userbot session doesn't reliably receive real-time *push* updates for busy broadcast channels: Telegram simply doesn't send them, even while the account is subscribed and the channel is posting. Reading a chat's recent history on demand, however, always works. So the **poller is the main delivery path**:
+
+- **First time it sees a chat**, it records the newest message id and forwards nothing. This is why existing posts are never replayed. It also happens after every restart, so **posts made while the bot was down are not forwarded**.
+- **Each cycle**, it reads up to 100 messages **oldest-first, starting just after the last one it handled**. If more than 100 arrived, the next cycle continues from there (and logs `catching up next cycle`), so posts are never skipped.
+- The **live listener** runs as well and forwards instantly when Telegram does push an update. A shared record of recent `(chat, message)` pairs (the last 4096) ensures a post seen both ways is forwarded once.
+- Removing a chat clears its saved position, so re-adding it later starts fresh instead of replaying what was posted in between.
+
+### Forwarding
+
+- `safe_forward` uses Telegram's **native forward**, so media and the "Forwarded from" header are kept.
+- **Flood limits:** on `FloodWait` it sleeps for the time Telegram asks, then retries once.
+- **"Restrict saving content" channels** refuse forwards. The bot logs one warning for that chat, stops trying, and shows `⚠️` in `/list_chats`. Removing and re-adding the chat lets it try again.
+- After a successful forward, if `NOTIFY_BOT_TOKEN` is set, it calls the Bot API `sendMessage` with `🔔 <keyword> — <first 140 characters>`.
+
+### Persistence and health
+
+- Every command that changes something saves `config.json` atomically (temp file → `fsync` → `os.replace`). A lock ensures two saves can't run at the same time.
+- A heartbeat file (`/sessions/heartbeat`) is updated at startup and every 60 s. Docker's health check marks the container **unhealthy** if it's older than 3 minutes (allowing 120 s for startup).
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| Container keeps restarting; logs say `no session file … no TTY` | You never logged in. Run `docker compose run --rm forwardbot`, log in, press Ctrl-C, then `docker compose up -d`. |
+| Bot doesn't reply to commands | Check you're typing in the **control chat** (`control chat: …` in the startup log). In a group, only your own messages count. Check `docker compose logs` for errors. |
+| `/add_chat` says it couldn't resolve a chat | Your account hasn't joined it. Join it in Telegram, then add it again. Log: `watchlist: could NOT resolve @…`. |
+| Matching posts aren't forwarded | Run `/list_keywords`: matching is whole-word and accent-sensitive. Wait at least one `POLL_INTERVAL`. Only posts made **after** the poller's first cycle on that chat (following `/add_chat` or a restart) are forwarded. Use `DIAG=1` to see what the live listener receives. |
+| `chat … forbids forwarding` in the logs | That channel has "Restrict saving content" turned on. Telegram doesn't allow forwarding from it. |
+| `notify failed … check NOTIFY_BOT_TOKEN` | Wrong token, the bot isn't an admin of the control chat, or `CONTROL_CHAT=me` (see [`NOTIFY_BOT_TOKEN`](#environment-variables-env)). |
+| `FloodWait …` warnings | Too many API calls. Increase `POLL_INTERVAL` or watch fewer chats. |
+| `docker compose ps` shows `unhealthy` | The event loop is stuck or crashed. Check the logs, then `docker compose restart forwardbot`. |
+| Login code never arrives | It's sent inside the Telegram app (the "Telegram" service chat), not by SMS. |
+| `config.json is malformed … refusing to overwrite` | The file in `fowardbot_config` isn't valid JSON. Fix it (see [Backups](#backups-and-moving-to-another-machine)) or delete it to start empty. |
+| `docker: permission denied` on the VM | Your shell lacks the `docker` group. Log out and back in (or run `newgrp docker`). |
+
+---
+
+## Security and privacy
+
+- **The session file is your Telegram account.** Anyone holding `userbot_tl.session` can act as you. Protect the VM and any backups of the `fowardbot_session` volume, and turn on Telegram's two-step verification.
+- `.env` contains your API credentials and (optionally) a bot token. It's gitignored; keep it that way.
+- SSH private keys (`ssh*`) are gitignored. Don't copy them to the server (the rsync command in Step 4 excludes them).
+- The VM firewall allows only SSH inbound; fail2ban blocks repeated SSH login attempts; security updates install automatically.
+- `DIAG=1` writes message text from every chat your account receives into the container logs. Turn it off when you're done debugging.
+- Automating a user account is allowed through Telegram's API, but heavy or abusive use can get the account limited. Keep `POLL_INTERVAL` sensible.
+
+---
+
+## Known limitations
+
+- **Latency:** forwards arrive within `POLL_INTERVAL` seconds (45 s by default), not instantly, unless Telegram happens to push the update live.
+- **Downtime gap:** posts made while the bot is stopped are not forwarded after a restart. This is deliberate, to avoid backlog spam.
+- **Albums:** only the message that has the caption (where the keyword is) is forwarded, not the whole album.
+- **Text only:** captionless media, polls and stickers are never matched.
+- **Accents and spacing** must match exactly (see [matching rules](#keyword-matching-rules)).
+- **One control chat** per bot instance.
+- **Watching the same chat twice** (once by id, once by `@username`) and then removing one entry stops monitoring until the next restart. Use one form per chat.
