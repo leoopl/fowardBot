@@ -33,6 +33,8 @@ control_id: "int | None" = None             # resolved marked id of the control 
 _last_seen_id: dict[int, int] = {}          # marked chat id -> highest message id handled (poller)
 _notify_token: str = ""                      # BotFather token; empty disables notifications
 
+POLL_BATCH = 100  # max messages read per chat per poll cycle (Telegram's per-request cap)
+
 KNOWN = {
     "add_keyword",
     "remove_keyword",
@@ -267,7 +269,10 @@ async def _poll_once(client: TelegramClient, store: "ConfigStore", control_chat)
                 log.warning("poller: baseline read failed for %s (%s)", cid, e)
             continue
         try:
-            msgs = await client.get_messages(cid, limit=30, min_id=last)
+            # reverse=True reads OLDEST-first starting right after `last`, so a
+            # burst larger than one batch is never skipped: the next cycle
+            # simply continues from where this batch ended.
+            msgs = await client.get_messages(cid, limit=POLL_BATCH, min_id=last, reverse=True)
         except FloodWaitError as e:
             await asyncio.sleep(getattr(e, "seconds", 5) + 1)
             continue
@@ -276,8 +281,10 @@ async def _poll_once(client: TelegramClient, store: "ConfigStore", control_chat)
             continue
         if not msgs:
             continue
+        if len(msgs) >= POLL_BATCH:
+            log.info("poller: chat %s has more than %d new posts; catching up next cycle", cid, POLL_BATCH)
         new_max = last
-        for m in reversed(msgs):  # get_messages is newest-first; process in order
+        for m in msgs:
             if m.id <= last:
                 continue
             new_max = max(new_max, m.id)
@@ -298,11 +305,22 @@ async def _poll_once(client: TelegramClient, store: "ConfigStore", control_chat)
 def register(client: TelegramClient, store: "ConfigStore", control_chat) -> None:
     diag_on = os.getenv("DIAG", "").strip() not in ("", "0", "false", "False")
 
-    # --- Command dispatcher: /commands typed in the control chat (in or out) ---
+    # --- Command dispatcher: /commands typed in the control chat ---
     @client.on(events.NewMessage(chats=control_chat))
     async def on_command(event):
         text = event.raw_text or ""
         if not text.startswith("/"):
+            return
+        # Forwarded posts (including our own keyword forwards) and inline-bot
+        # results are content, never commands — otherwise a watched post that
+        # starts with e.g. "/remove_keyword" would reconfigure the bot.
+        if event.message.fwd_from or event.message.via_bot_id:
+            return
+        # Only you may issue commands. In a broadcast channel only admins can
+        # post (and posts may not be flagged outgoing), so accept them there;
+        # in groups and private chats require your own (outgoing) message.
+        is_broadcast = event.is_channel and not event.is_group
+        if not event.out and not is_broadcast:
             return
         if text.split(maxsplit=1)[0][1:].lower() not in KNOWN:
             return
@@ -454,6 +472,11 @@ async def _dispatch(name: str, arg: str, event, store: "ConfigStore", client: Te
             try:
                 ent = await client.get_entity(parsed)
                 mid = utils.get_peer_id(ent)
+                if mid not in watched_ids:
+                    # Newly watched: drop any read position left from an earlier
+                    # watch period so the poller re-baselines instead of
+                    # replaying posts made while the chat was not watched.
+                    _last_seen_id.pop(mid, None)
                 watched_ids.add(mid)
                 if isinstance(parsed, str):
                     _id_by_username[parsed] = mid
@@ -498,6 +521,7 @@ async def _dispatch(name: str, arg: str, event, store: "ConfigStore", client: Te
                 store.chat_ids.discard(parsed)
                 watched_ids.discard(parsed)
                 forwards_blocked.discard(parsed)
+                _last_seen_id.pop(parsed, None)
             else:
                 display = f"@{parsed}"
                 if parsed not in store.chat_usernames:
@@ -508,6 +532,7 @@ async def _dispatch(name: str, arg: str, event, store: "ConfigStore", client: Te
                 if mid is not None:
                     watched_ids.discard(mid)
                     forwards_blocked.discard(mid)
+                    _last_seen_id.pop(mid, None)
             removed.append(display)
         if removed:
             await store.save()

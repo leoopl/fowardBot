@@ -71,7 +71,7 @@ runcmd:
   - systemctl start docker
   - usermod -aG docker ubuntu
 
-  # ── 2 GB swap (build safety buffer for TgCrypto compilation) ────────────────
+  # ── 2 GB swap (safety buffer for the Docker image build) ────────────────────
   - fallocate -l 2G /swapfile
   - chmod 600 /swapfile
   - mkswap /swapfile
@@ -91,6 +91,10 @@ runcmd:
   # ── unattended-upgrades ───────────────────────────────────────────────────────
   - systemctl enable unattended-upgrades
   - systemctl start unattended-upgrades
+
+  # ── project directory (first-login.sh expects ~/fowardBot) ──────────────────
+  - mkdir -p /home/ubuntu/fowardBot
+  - chown ubuntu:ubuntu /home/ubuntu/fowardBot
 
   # ── done marker (first-login.sh checks for this) ─────────────────────────────
   - bash -c 'echo "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" > /home/ubuntu/.cloud-init-done'

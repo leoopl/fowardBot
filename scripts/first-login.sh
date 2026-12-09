@@ -118,7 +118,7 @@ echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━�
 echo -e "${CYAN}  Telegram authentication${NC}"
 echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo ""
-echo "  Pyrogram will ask for your phone number and a confirmation code"
+echo "  Telethon will ask for your phone number and a confirmation code"
 echo "  sent to your Telegram app. If you have 2FA enabled, it will also"
 echo "  ask for your password."
 echo ""
@@ -128,7 +128,16 @@ echo "  saved to a Docker volume and will be reused on every future start."
 echo ""
 read -rp "  Press Enter to begin authentication: "
 
-docker compose run --rm forwardbot
+# Ctrl-C makes `docker compose run` exit non-zero (130), which `set -e` would
+# treat as a failure and abort before the bot is started. Tolerate it, then
+# check that a session file was actually written instead.
+docker compose run --rm forwardbot || true
+
+step "Checking that the Telegram session was saved..."
+if ! docker compose run --rm forwardbot test -f /sessions/userbot_tl.session; then
+    die "No session file found — authentication did not complete. Re-run this script, or: docker compose run --rm forwardbot"
+fi
+info "Session saved."
 
 # ── 7. start detached ─────────────────────────────────────────────────────────
 echo ""
@@ -154,7 +163,9 @@ echo "    docker compose ps                     # container status + health"
 echo "    docker compose restart forwardbot     # restart the bot"
 echo "    docker compose down                   # stop and remove container"
 echo ""
-echo "  Configure the bot from your Telegram Saved Messages chat:"
+echo "  Configure the bot from your control chat (Saved Messages by default,"
+echo "  or the chat set in CONTROL_CHAT in .env):"
+echo "    /help"
 echo "    /add_keyword <phrase>"
 echo "    /add_chat <id or @username>"
 echo "    /list_keywords"
