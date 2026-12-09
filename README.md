@@ -10,9 +10,11 @@ It logs in as **your own Telegram account** (through Telegram's MTProto API, usi
 
 1. [What it does](#what-it-does)
 2. [What's in this repository](#whats-in-this-repository)
+   - [Private files and secrets (not on GitHub)](#private-files-and-secrets-not-on-github)
 3. [Step-by-step guide: deploy on Oracle Cloud (Always Free)](#step-by-step-guide-deploy-on-oracle-cloud-always-free)
 4. [Running on any other Docker host](#running-on-any-other-docker-host)
 5. [Moving to another computer (without GitHub)](#moving-to-another-computer-without-github)
+   - [Adding the SSH key to the project on a new computer](#adding-the-ssh-key-to-the-project-on-a-new-computer)
 6. [Using the bot](#using-the-bot)
 7. [Configuration reference](#configuration-reference)
 8. [Day-to-day operations](#day-to-day-operations)
@@ -59,20 +61,40 @@ flowchart LR
 | `requirements.txt` | Pinned dependencies: `telethon==1.36.0`, and `cryptg==0.4.0` (optional, faster encryption; prebuilt wheels exist for amd64 and arm64). |
 | `Dockerfile` | Two-stage build on `python:3.11-slim`: the first stage builds the dependency wheels, the second installs only those wheels, so the final image has no compilers. |
 | `docker-compose.yml` | The single `forwardbot` service: settings from `.env`, two named volumes, `restart: unless-stopped`, and a heartbeat-based health check. |
-| `.env.example` | Template for `.env`, listing every setting with comments. |
+| `.env.example` | Template for `.env`: every setting explained (where to get each value), plus deployment notes (`VM_HOST`, `VM_USER`, `SSH_KEY`) that the bot ignores. Contains no real values. |
 | `.gitignore` | Keeps secrets and local files out of git: `.env`, `*.session`, `__pycache__/`, `ssh*` (VM SSH keys), and `config/config.json` (left over from an older layout; the config now lives in a Docker volume). |
 | `scripts/cloud-init.yml` | Oracle Cloud setup script that runs automatically on the VM's first boot: installs Docker, sets up a firewall allowing only SSH, adds 2 GB of swap, enables fail2ban and automatic security updates, and creates `~/fowardBot`. |
 | `scripts/cloud-init.sh` | The same setup written as a shell script, for when you'd rather paste a script than cloud-config. Logs to `/var/log/cloud-init-fowardbot.log`. |
 | `scripts/first-login.sh` | Run once after your first SSH login. Checks setup finished, asks for `API_ID`/`API_HASH`, builds the image, runs the Telegram login, checks the session was saved, then starts the bot in the background. |
 | `scripts/init.sh` | Alternative to cloud-init for an **already running** Ubuntu server: does the same setup when run with `sudo`, safe to run more than once, then prints next steps. |
 
-**Local-only files (never committed):**
+### Private files and secrets (not on GitHub)
 
-| Path | What it is |
-| --- | --- |
-| `.env` | Your real settings and secrets. Created from `.env.example`. |
-| `ssh-key-*.key` | The VM's SSH private key, if you saved it here (Oracle names downloaded keys this way). Ignored by the `ssh*` rule. |
-| `__pycache__/` | Python bytecode from running modules locally. Safe to delete. |
+Everything below is kept **out of git on purpose**. Keep a private copy of each item in a password manager or a private folder: never in the repo, chat or email.
+
+| Item | Secret? | Where it comes from | Where it's used |
+| --- | --- | --- | --- |
+| `API_ID` / `API_HASH` | `API_HASH`: **yes** | <https://my.telegram.org> → *API development tools* | `.env` |
+| `CONTROL_CHAT` | No | `me`, or the id `/chatid` shows in your control channel | `.env` |
+| `NOTIFY_BOT_TOKEN` | **Yes** | @BotFather → `/mybots` → your bot → *API Token* (revoke it there if it leaks) | `.env` |
+| `POLL_INTERVAL`, `LOG_LEVEL`, `DIAG` | No | Your choice (defaults in `.env.example`) | `.env` |
+| `VM_HOST`, `VM_USER`, `SSH_KEY` | No | Oracle console → *Compute → Instances* (public IP); user `ubuntu`; path to your key | Your shell for `ssh`/`rsync` (the bot ignores them) |
+| SSH private key `ssh-key-<date>.key` (this deployment: `ssh-key-2026-06-03.key`) | **Yes** | Downloaded **once** when the VM was created; Oracle can't show it again, so back it up | `ssh`/`rsync` to the VM |
+| Telegram phone number and 2-step password | **Yes** | Your Telegram account | Typed once, at the first login |
+| Telegram session `userbot_tl.session` | **Yes**: full access to your account | Created by the first login | `fowardbot_session` volume |
+| `config.json` (keywords and chats) | No | Your `/add_…` commands | `fowardbot_config` volume |
+| `__pycache__/` | No | Running Python locally | Nothing; safe to delete |
+
+**Private env file.** Keep your master `.env` outside the project, e.g. as `fowardBot.env` in a private folder, and copy it in when needed. `.env.example` explains every variable. If you edit it on Windows, save it with LF line endings.
+
+```bash
+cp /path/to/private/fowardBot.env .env           # from WSL, a Windows folder is /mnt/c/Users/<you>/...
+set -a; . ./.env; set +a                         # load VM_HOST, VM_USER, SSH_KEY into your shell
+ssh -i "$SSH_KEY" "$VM_USER@$VM_HOST"            # connect to the VM
+scp -i "$SSH_KEY" .env "$VM_USER@$VM_HOST":~/fowardBot/.env   # first-login.sh then skips the credential prompts
+```
+
+**SSH key.** It lives in the project folder, where the `ssh*` rule in `.gitignore` keeps it out of git. Keep it on a Linux filesystem with `chmod 400`: ssh refuses keys others can read, and on WSL `chmod` doesn't work on `/mnt/c/…`. Never copy it to the VM. If it's lost, you'd need Oracle's recovery options (such as the instance console connection) or a new VM. To set it up on another computer, see [Adding the SSH key to the project on a new computer](#adding-the-ssh-key-to-the-project-on-a-new-computer).
 
 **Docker volumes** (created by Compose; prefixed with the **lowercased folder name**, so `fowardbot_…` when the project lives in `~/fowardBot`):
 
@@ -94,6 +116,7 @@ This takes you from nothing to a bot running 24/7 on a free Oracle Cloud ARM VM.
 - A **Telegram account** that has **already joined** every channel or group you want to watch. The bot can only read chats your account is a member of.
 - An **Oracle Cloud** account (the Always Free tier is enough).
 - A computer with `ssh` (and `rsync` or `git` to copy the code). Linux, macOS, or Windows with WSL all work.
+- A **private place for secrets** (a password manager or private folder) for your env file and SSH key. See [Private files and secrets](#private-files-and-secrets-not-on-github).
 
 ### Step 1: Get your Telegram API credentials
 
@@ -146,7 +169,11 @@ rsync -av \
   ./ ubuntu@<public-ip>:~/fowardBot/
 ```
 
-The excludes keep your SSH key and local `.env` off the server. `first-login.sh` will create a fresh `.env` there.
+The excludes keep your SSH key and local `.env` off the server. `first-login.sh` will create a fresh `.env` there. If you already have a private env file, copy it to the VM first and the script will skip the credential prompts:
+
+```bash
+scp -i ~/.ssh/ssh-key-<date>.key /path/to/private/fowardBot.env ubuntu@<public-ip>:~/fowardBot/.env
+```
 
 **Option B: clone from GitHub** (on the VM). Note the explicit target folder name:
 
@@ -167,7 +194,7 @@ bash ~/fowardBot/scripts/first-login.sh
 What happens, in order:
 
 1. **Checks:** setup finished, Docker works, and all project files are present.
-2. **`.env`:** created from `.env.example`. The script asks for your `API_ID` and `API_HASH` from Step 1.
+2. **`.env`:** created from `.env.example`, and the script asks for your `API_ID` and `API_HASH` from Step 1. If you copied your private env file in Step 4, it's used as-is and nothing is asked.
 3. **Build:** `docker compose build`. The first build takes a few minutes.
 4. **Telegram login:** press Enter when asked, then answer Telethon's prompts:
 
@@ -274,7 +301,7 @@ Any Linux machine (amd64 or arm64) with Docker Engine and the Compose plugin wor
 
 ```bash
 git clone https://github.com/leoopl/forwardBot.git fowardBot && cd fowardBot   # no GitHub? see the next section
-cp .env.example .env && nano .env      # set API_ID and API_HASH (plus any options)
+cp .env.example .env && nano .env      # set API_ID and API_HASH, or copy in your private env file instead
 docker compose build
 docker compose run --rm forwardbot     # log in to Telegram; Ctrl-C after "up — forwarding …"
 docker compose up -d
@@ -293,10 +320,10 @@ The git repository holds all the code: nothing else is needed to build the image
 
 | What | Where it lives | Needed on the new computer? | How to bring it |
 | --- | --- | --- | --- |
-| `.env` | Project folder (gitignored) | **Yes** | Copy it privately, or rebuild it from `.env.example`. `API_ID`/`API_HASH` work on any machine; get the bot token again from @BotFather → `/mybots` → *API Token*; get `CONTROL_CHAT` with `/chatid`. |
+| `.env` | Your private env file (e.g. `fowardBot.env`), copied into the project as `.env` | **Yes** | Copy your private env file in as `.env`, or rebuild it from `.env.example`. `API_ID`/`API_HASH` work on any machine; get the bot token again from @BotFather → `/mybots` → *API Token*; get `CONTROL_CHAT` with `/chatid`. |
 | Telegram login (`userbot_tl.session`) | `fowardbot_session` volume, on the machine that **runs** the bot | **Yes** | Log in again on the new machine (simplest), or copy the volume. |
 | Keywords and chats (`config.json`) | `fowardbot_config` volume, on the machine that **runs** the bot | Optional | Export/import it (see [Backups](#backups-and-moving-to-another-machine)), or add them again with commands. |
-| SSH key (`ssh-key-*.key`) | Project folder (gitignored) | Only to manage the Oracle VM from there | Copy it privately to a **Linux** filesystem (e.g. `~/.ssh/`) and `chmod 400` it. On WSL, `chmod` doesn't work on `/mnt/c/…`, and ssh rejects keys it considers too open. |
+| SSH key (`ssh-key-*.key`) | Project folder (gitignored) | Only to manage the Oracle VM from there | See [Adding the SSH key to the project on a new computer](#adding-the-ssh-key-to-the-project-on-a-new-computer). |
 
 The new computer also needs **Docker Engine with the Compose plugin**, and internet access to Docker Hub and PyPI for the build. GitHub access is not needed.
 
@@ -316,7 +343,7 @@ git clone fowardBot.bundle fowardBot        # from the bundle
 tar xzf fowardBot.tar.gz                    # or from the archive
 ```
 
-Then copy `.env` into `fowardBot/` over a private channel (`scp`, USB), not chat or email.
+Then copy your private env file in as `fowardBot/.env` over a private channel (`scp`, USB), not chat or email, and update its `SSH_KEY` path for this computer. If you'll manage the VM from here, also add the SSH key ([see below](#adding-the-ssh-key-to-the-project-on-a-new-computer)).
 
 **3. Stop the bot on the old machine first:** `docker compose down`. Running both at once causes problems either way:
 
@@ -334,6 +361,61 @@ docker compose up -d
 ```
 
 **5. Clean up.** Once the new machine works, end the old machine's session in *Telegram → Settings → Devices*, and delete any `.env` or key copies you no longer need.
+
+### Adding the SSH key to the project on a new computer
+
+You need this to reach the Oracle VM (`ssh`, `rsync`, updates) from a new desktop. The key lives in the project folder, where the `ssh*` rule in `.gitignore` keeps it out of git.
+
+**1. Bring the key over privately.** Copy `ssh-key-2026-06-03.key` (your VM's key) from your backup or the old computer by USB stick or `scp`. Don't send it by chat, email or a shared cloud folder.
+
+**2. Put it in the project folder and lock it down.**
+
+On Linux, macOS or WSL (on WSL, the project must be on the Linux filesystem, e.g. `~/projects/…`, **not** under `/mnt/c/…`, or `chmod` won't work):
+
+```bash
+cd ~/path/to/fowardBot
+cp /mnt/c/Users/<you>/Desktop/ssh-key-2026-06-03.key .   # WSL example; on Linux/macOS copy it from wherever it is
+chmod 400 ssh-key-2026-06-03.key                          # ssh refuses keys others can read
+git check-ignore -v ssh-key-2026-06-03.key                # must print a line ending in the key's name (= ignored)
+```
+
+If `git check-ignore` prints nothing, the key is **not** ignored. Don't commit until `.gitignore` contains `ssh*`.
+
+On native Windows (PowerShell, with the built-in OpenSSH client):
+
+```powershell
+cd C:\path\to\fowardBot
+Copy-Item E:\ssh-key-2026-06-03.key .                     # e.g. from a USB stick
+icacls .\ssh-key-2026-06-03.key /inheritance:r /grant:r "$($env:USERNAME):(R)"   # only you can read it
+```
+
+**3. Point your env file at it.** In `.env` (and in your master `fowardBot.env`), set the key's path on **this** computer and the VM's address. Don't use `<…>` placeholders in `.env`, because the shell reads `<` and `>` as redirections:
+
+```bash
+VM_HOST=203.0.113.10                                   # your VM's public IP (Oracle console → Compute → Instances)
+VM_USER=ubuntu
+SSH_KEY=~/path/to/fowardBot/ssh-key-2026-06-03.key
+```
+
+**4. Test the connection.** The first time, ssh asks you to confirm the server's fingerprint: type `yes`.
+
+```bash
+set -a; . ./.env; set +a
+ssh -i "$SSH_KEY" "$VM_USER@$VM_HOST" 'cd ~/fowardBot && docker compose ps'
+```
+
+On native Windows: `ssh -i .\ssh-key-2026-06-03.key ubuntu@<public-ip>`.
+
+**Optional shortcut.** Add this to `~/.ssh/config` (on Windows: `C:\Users\<you>\.ssh\config`):
+
+```
+Host fowardbot-vm
+    HostName <public-ip>
+    User ubuntu
+    IdentityFile ~/path/to/fowardBot/ssh-key-2026-06-03.key
+```
+
+Then `ssh fowardbot-vm` works, and the Step 4 rsync becomes `rsync -av --exclude … ./ fowardbot-vm:~/fowardBot/`. If ssh complains, see [Troubleshooting](#troubleshooting).
 
 ---
 
@@ -414,6 +496,8 @@ Rio de Janeiro
 | `POLL_INTERVAL` | `45` | Seconds between history polls. Lower = faster forwards but more API calls (very low values risk Telegram flood limits). |
 | `NOTIFY_BOT_TOKEN` | *(empty = off)* | BotFather token for 🔔 alerts. The bot must be an **admin** of a channel/group control chat. With `CONTROL_CHAT=me`, a bot cannot post to your Saved Messages: it would try to message you directly instead, which only works if you've opened a chat with the bot and pressed *Start*. Otherwise each match logs `notify failed`. |
 | `DIAG` | *(empty = off)* | `1` logs every incoming message the live listener sees (chat id, match, first 100 characters). For debugging only: it logs message text from all your chats. |
+
+`.env.example` also has **`VM_HOST`, `VM_USER` and `SSH_KEY`**: deployment notes for your shell (`ssh`/`rsync` to the VM). The bot ignores them. See [Private files and secrets](#private-files-and-secrets-not-on-github).
 
 After editing `.env`, apply it with **`docker compose up -d`**. `docker compose restart` keeps the old settings.
 
@@ -532,6 +616,8 @@ A userbot session doesn't reliably receive real-time *push* updates for busy bro
 | Login code never arrives | It's sent inside the Telegram app (the "Telegram" service chat), not by SMS. |
 | `config.json is malformed … refusing to overwrite` | The file in `fowardbot_config` isn't valid JSON. Fix it (see [Backups](#backups-and-moving-to-another-machine)) or delete it to start empty. |
 | `docker: permission denied` on the VM | Your shell lacks the `docker` group. Log out and back in (or run `newgrp docker`). |
+| ssh: `WARNING: UNPROTECTED PRIVATE KEY FILE!` | Others can read the key. Run `chmod 400` on it (on WSL, the key must not be under `/mnt/c/…`), or the `icacls` command on Windows. See [Adding the SSH key](#adding-the-ssh-key-to-the-project-on-a-new-computer). |
+| ssh: `Permission denied (publickey)` | Wrong key, wrong user (must be `ubuntu`), or wrong IP. Check `VM_HOST` against the Oracle console, and that `SSH_KEY` points to the key created with the VM. |
 
 ---
 
@@ -539,7 +625,7 @@ A userbot session doesn't reliably receive real-time *push* updates for busy bro
 
 - **The session file is your Telegram account.** Anyone holding `userbot_tl.session` can act as you. Protect the VM and any backups of the `fowardbot_session` volume, and turn on Telegram's two-step verification.
 - `.env` contains your API credentials and (optionally) a bot token. It's gitignored; keep it that way.
-- SSH private keys (`ssh*`) are gitignored. Don't copy them to the server (the rsync command in Step 4 excludes them).
+- SSH private keys (`ssh*`) are gitignored. Don't copy them to the server (the rsync command in Step 4 excludes them). Back up the key and your private env file somewhere private: Oracle can't re-issue the key.
 - The VM firewall allows only SSH inbound; fail2ban blocks repeated SSH login attempts; security updates install automatically.
 - `DIAG=1` writes message text from every chat your account receives into the container logs. Turn it off when you're done debugging.
 - Automating a user account is allowed through Telegram's API, but heavy or abusive use can get the account limited. Keep `POLL_INTERVAL` sensible.
