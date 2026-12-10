@@ -178,7 +178,7 @@ scp -i ~/.ssh/ssh-key-<date>.key /path/to/private/fowardBot.env ubuntu@<public-i
 **Option B: clone from GitHub** (on the VM). Note the explicit target folder name:
 
 ```bash
-git clone https://github.com/leoopl/forwardBot.git ~/fowardBot
+git clone https://github.com/leoopl/fowardBot.git ~/fowardBot
 ```
 
 If the repository is private, either set up git credentials on the VM or use Option A.
@@ -300,7 +300,7 @@ You're done. The bot restarts automatically after crashes and VM reboots (`resta
 Any Linux machine (amd64 or arm64) with Docker Engine and the Compose plugin works. On a fresh Ubuntu server you can run `sudo bash scripts/init.sh` to install and set up everything the cloud-init script would.
 
 ```bash
-git clone https://github.com/leoopl/forwardBot.git fowardBot && cd fowardBot   # no GitHub? see the next section
+git clone https://github.com/leoopl/fowardBot.git fowardBot && cd fowardBot   # no GitHub? see the next section
 cp .env.example .env && nano .env      # set API_ID and API_HASH, or copy in your private env file instead
 docker compose build
 docker compose run --rm forwardbot     # log in to Telegram; Ctrl-C after "up — forwarding …"
